@@ -1,0 +1,155 @@
+diff --git a/src/mem/cache/base.cc b/src/mem/cache/base.cc
+index f6563e1..7dff88f 100644
+--- a/src/mem/cache/base.cc
++++ b/src/mem/cache/base.cc
+@@ -65,6 +65,7 @@
+ #include "params/WriteAllocator.hh"
+ #include "sim/cur_tick.hh"
+ 
++#include "mem/course24.hh"
+ namespace gem5
+ {
+ 
+@@ -503,11 +504,19 @@ BaseCache::recvTimingReq(PacketPtr pkt)
+         if (prefetcher && blk && blk->wasPrefetched()) {
+             DPRINTF(Cache, "Hit on prefetch for addr %#x (%s)\n",
+                     pkt->getAddr(), pkt->isSecure() ? "s" : "ns");
++            c24::useful(c24::core(name()));
+             blk->clearPrefetched();
+         }
+ 
+         handleTimingReqHit(pkt, blk, request_time);
+     } else {
++        if(pkt->isRead() && !pkt->req->getExtension<c24::Meta>()){
++            auto *old24=mshrQueue.findMatch(pkt->getBlockAddr(blkSize),pkt->isSecure());
++            if(old24){
++                auto m24=old24->getTarget()->pkt->req->getExtension<c24::Meta>();
++                if(m24){m24->merged=true;if(c24::roi())c24::stats.combined++;}
++            }
++        }
+         handleTimingReqMiss(pkt, blk, forward_time, request_time);
+ 
+         ppMiss->notify(CacheAccessProbeArg(pkt,accessor));
+@@ -954,6 +963,8 @@ BaseCache::getNextQueueEntry()
+     assert(!miss_mshr && !wq_entry);
+     if (prefetcher && mshrQueue.canPrefetch() && !isBlocked()) {
+         // If we have a miss queue slot, we can try a prefetch
++        int core24=c24::core(name());
++        if(!c24::allow(core24,mshrQueue.free24(),true))return nullptr;
+         PacketPtr pkt = prefetcher->getPacket();
+         if (pkt) {
+             Addr pf_addr = pkt->getBlockAddr(blkSize);
+@@ -984,6 +995,7 @@ BaseCache::getNextQueueEntry()
+                 // allocate an MSHR and return it, note
+                 // that we send the packet straight away, so do not
+                 // schedule the send
++                c24::accept(core24);
+                 return allocateMissBuffer(pkt, curTick(), false);
+             }
+         }
+@@ -1299,6 +1311,8 @@ BaseCache::access(PacketPtr pkt, CacheBlk *&blk, Cycles &lat,
+ 
+     // Access block in the tags
+     Cycles tag_latency(0);
++    if(name()=="system.l3" && pkt->isRead() && !pkt->req->getExtension<c24::Meta>())
++        c24::demand(pkt->getBlockAddr(blkSize), c24::origin(system->getRequestorName(pkt->req->requestorId())));
+     blk = tags->accessBlock(pkt, tag_latency);
+ 
+     DPRINTF(Cache, "%s for %s %s\n", __func__, pkt->print(),
+@@ -1705,13 +1719,22 @@ BaseCache::allocateBlock(const PacketPtr pkt, PacketList &writebacks)
+     // Print victim block's information
+     DPRINTF(CacheRepl, "Replacement victim: %s\n", victim->print());
+ 
++    bool l324=name()=="system.l3";
++    bool valid24=l324 && victim->isValid();
++    Addr old24=valid24?regenerateBlkAddr(victim):0;
+     // Try to evict blocks; if it fails, give up on allocation
+     if (!handleEvictions(evict_blks, writebacks)) {
+         return nullptr;
+     }
+ 
+     // Insert new block at victimized entry
++    if(l324){
++        auto m=pkt->req->getExtension<c24::Meta>();
++        int owner=m?m->core:(pkt->isRead()?c24::origin(system->getRequestorName(pkt->req->requestorId())):-1);
++        c24::fill(addr,old24,valid24,owner,m&&!m->merged,m&&m->low);
++    }
+     tags->insertBlock(pkt, victim);
++    c24::distant=false;
+ 
+     // If using a compressor, set compression data. This must be done after
+     // insertion, as the compression bit may be set.
+@@ -1918,8 +1941,10 @@ BaseCache::nextQueueReadyTime() const
+     // Don't signal prefetch ready time if no MSHRs available
+     // Will signal once enoguh MSHRs are deallocated
+     if (prefetcher && mshrQueue.canPrefetch() && !isBlocked()) {
+-        nextReady = std::min(nextReady,
+-                             prefetcher->nextPrefetchReadyTime());
++        Tick ready24=prefetcher->nextPrefetchReadyTime();
++        if(ready24!=MaxTick && !c24::allow(c24::core(name()),mshrQueue.free24(),false))
++            ready24=std::max(ready24,std::min(c24::edge+Tick(c24::period)*1000,curTick()+16000));
++        nextReady=std::min(nextReady,ready24);
+     }
+ 
+     return nextReady;
+diff --git a/src/mem/cache/mshr_queue.hh b/src/mem/cache/mshr_queue.hh
+index 74aaa0d..ec748eb 100644
+--- a/src/mem/cache/mshr_queue.hh
++++ b/src/mem/cache/mshr_queue.hh
+@@ -155,6 +155,7 @@ class MSHRQueue : public Queue<MSHR>
+      * Returns true if sufficient mshrs for prefetch.
+      * @return True if sufficient mshrs for prefetch.
+      */
++    int free24() const {return numEntries-numReserve-allocated;}
+     bool canPrefetch() const
+     {
+         // @todo we may want to revisit the +1, currently added to
+diff --git a/src/mem/cache/replacement_policies/brrip_rp.cc b/src/mem/cache/replacement_policies/brrip_rp.cc
+index b4cf944..43bc520 100644
+--- a/src/mem/cache/replacement_policies/brrip_rp.cc
++++ b/src/mem/cache/replacement_policies/brrip_rp.cc
+@@ -34,6 +34,7 @@
+ #include "base/logging.hh" // For fatal_if
+ #include "params/BRRIPRP.hh"
+ 
++#include "mem/course24.hh"
+ namespace gem5
+ {
+ 
+@@ -83,7 +84,7 @@ BRRIP::reset(const std::shared_ptr<ReplacementData>& replacement_data) const
+     // Replacement data is inserted as "long re-reference" if lower than btp,
+     // "distant re-reference" otherwise
+     casted_replacement_data->rrpv.saturate();
+-    if (rng->random<unsigned>(1, 100) <= btp) {
++    if (rng->random<unsigned>(1, 100) <= btp && !c24::distant) {
+         casted_replacement_data->rrpv--;
+     }
+ 
+diff --git a/src/mem/mem_ctrl.cc b/src/mem/mem_ctrl.cc
+index 97c7741..3e81802 100644
+--- a/src/mem/mem_ctrl.cc
++++ b/src/mem/mem_ctrl.cc
+@@ -51,6 +51,7 @@
+ #include "mem/nvm_interface.hh"
+ #include "sim/system.hh"
+ 
++#include "mem/course24.hh"
+ namespace gem5
+ {
+ 
+@@ -277,6 +278,7 @@ MemCtrl::addToReadQueue(PacketPtr pkt,
+                        pkt->qosValue(), mem_pkt->addr, 1);
+ 
+             mem_intr->readQueueSize++;
++            c24::change(1);
+ 
+             // Update stats
+             stats.avgRdQLen = totalReadQueueSize + respQueue.size();
+@@ -521,6 +523,7 @@ MemCtrl::processRespondEvent(MemInterface* mem_intr,
+     }
+ 
+     queue.pop_front();
++    c24::change(-1);
+ 
+     if (!queue.empty()) {
+         assert(queue.front()->readyTime >= curTick());

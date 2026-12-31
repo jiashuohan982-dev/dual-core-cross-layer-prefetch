@@ -1,0 +1,16 @@
+# Build artifacts & simulation outputs
+build/
+m5out/
+runs*/
+bench24/
+*.o
+*.so
+*.pyc
+__pycache__/
+*.log
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
